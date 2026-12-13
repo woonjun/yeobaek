@@ -1115,15 +1115,18 @@ function drawStroke(ctx, st) {
     for (let j = 1; j < n; j++) { const mx = (p[2 * j - 2] + p[2 * j]) / 2, my = (p[2 * j - 1] + p[2 * j + 1]) / 2; ctx.quadraticCurveTo(p[2 * j - 2], p[2 * j - 1], mx, my); }
     ctx.lineTo(p[2 * n - 2], p[2 * n - 1]); ctx.stroke(); return;
   }
-  let lx = p[0], ly = p[1];
+  // pressure changes the width; neighbouring pieces with the same width go into one path (one stroke() call)
+  let lx = p[0], ly = p[1], cw = -1;
   for (let j = 1; j < n; j++) {
+    const w = penWidth(st.w, st.pr[j - 1]);
+    if (w !== cw) { if (cw >= 0) ctx.stroke(); ctx.lineWidth = cw = w; ctx.beginPath(); ctx.moveTo(lx, ly); }
     const mx = (p[2 * j - 2] + p[2 * j]) / 2, my = (p[2 * j - 1] + p[2 * j + 1]) / 2;
-    ctx.lineWidth = penWidth(st.w, st.pr[j - 1]);
-    ctx.beginPath(); ctx.moveTo(lx, ly); ctx.quadraticCurveTo(p[2 * j - 2], p[2 * j - 1], mx, my); ctx.stroke();
+    ctx.quadraticCurveTo(p[2 * j - 2], p[2 * j - 1], mx, my);
     lx = mx; ly = my;
   }
-  ctx.lineWidth = penWidth(st.w, st.pr[n - 1]);
-  ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(p[2 * n - 2], p[2 * n - 1]); ctx.stroke();
+  const w = penWidth(st.w, st.pr[n - 1]);
+  if (w !== cw) { ctx.stroke(); ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(lx, ly); }
+  ctx.lineTo(p[2 * n - 2], p[2 * n - 1]); ctx.stroke();
 }
 function redrawPage(c, pg) {
   if (!pg.ink || !pg.ink.width) return;
