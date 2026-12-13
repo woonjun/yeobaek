@@ -1178,7 +1178,7 @@ function shouldDraw(e) {
    iPad Safari sometimes loses pencil events (a known WebKit bug around Scribble): a stroke's
    "touched" or "lifted" signal can go missing. The app starts and ends strokes from whatever
    signal does arrive, and keeps a small tally so missed input can be checked later. */
-const DIAG0 = () => ({ since: Date.now(), down: 0, lateStart: 0, lateEnd: 0, cancel: 0, ignored: {} });
+const DIAG0 = () => ({ since: Date.now(), down: 0, lateStart: 0, lateEnd: 0, cancel: 0, touch: 0, handover: 0, ignored: {} });
 const diag = (() => { try { return Object.assign(DIAG0(), JSON.parse(localStorage.getItem('yb.diag') || '{}')); } catch { return DIAG0(); } })();
 function saveDiag() { try { localStorage.setItem('yb.diag', JSON.stringify(diag)); } catch {} }
 const ignoreDown = r => { diag.ignored[r] = (diag.ignored[r] || 0) + 1; };
@@ -1191,6 +1191,9 @@ function guardTouch(node) {
 }
 function beginStroke(c, el, e, late) {
   const pg = c.pages[+el.dataset.i]; if (!pg) return false;
+  if (c.active && c.active.via === 'touch' && e.pointerType === 'pen' && performance.now() - c.active.t0 < 150) {
+    c.active.id = e.pointerId; c.active.via = null; lastPen = performance.now(); return true;   // pointer events turned up: same stroke
+  }
   if (c.active) {
     if (e.pointerType === 'pen' || (c.active.id !== e.pointerId && c.active.type === e.pointerType)) endPointer({ pointerId: c.active.id, pointerType: c.active.type }, false);
     else return false;
@@ -1227,6 +1230,7 @@ pagesEl.addEventListener('pointerdown', e => {
   if (!el) { if (pen) ignoreDown('outside'); return; }
   if (!shouldDraw(e)) return;
   e.preventDefault();
+  if (pen) releaseFocus();
   beginStroke(c, el, e, false);
 });
 window.addEventListener('pointermove', e => {
@@ -1244,13 +1248,17 @@ window.addEventListener('pointermove', e => {
     return;
   }
   if (e.pointerId !== c.active.id) return;
+  c.active.tmMiss = 0;
   if (c.active.type === 'pen' && e.pointerType === 'pen' && !(e.buttons & 1) && !e.pressure) { diag.lateEnd++; endPointer(e, false); return; }   // lifted, but no "lifted" signal
   e.preventDefault();
   const a = c.active;
   if (a.erase) showCursor(c, e);
   if (a.type === 'pen') lastPen = performance.now();
   const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
-  for (const ev of (evs.length ? evs : [e])) {
+  feedPoints(c, a, evs.length ? evs : [e]);
+});
+function feedPoints(c, a, evs) {
+  for (const ev of evs) {
     const pt = toPage(a.pg, ev);
     if (a.lasso) {
       const L = a.lasso, lx = L[L.length - 2], ly = L[L.length - 1];
@@ -1268,7 +1276,7 @@ window.addEventListener('pointermove', e => {
     p.push(pt.x, pt.y); a.st.pr.push(pq(ev));
     liveSeg(a);
   }
-});
+}
 
 function endPointer(e, cancel) {
   const c = cur; if (!c || !c.active || e.pointerId !== c.active.id) return;
@@ -1295,8 +1303,63 @@ function endPointer(e, cancel) {
   if (a.pg.renderedScale !== c.scale || !a.pg.visible) pump();
 }
 window.addEventListener('pointerup', e => endPointer(e, false), true);
-window.addEventListener('pointercancel', e => endPointer(e, true), true);
+window.addEventListener('pointercancel', e => { if (!penToTouch(e)) endPointer(e, true); }, true);
 pagesEl.addEventListener('lostpointercapture', e => { if (e.pointerType === 'mouse') endPointer(e, false); });
+
+/* ---------- pencil through touch events ----------
+   On iPad, Safari can stop sending pointer events for the pencil (often right after the pencil taps
+   a button) while its touch events keep coming. Then strokes would not start, or would break off.
+   So the pencil's touch events can start, continue and end a stroke on their own; if pointer events
+   turn up, they take the stroke over again. */
+const stylusTouch = (e, id) => [...e.changedTouches].find(t => t.touchType === 'stylus' && (id === undefined || t.identifier === id));
+const touchPt = t => ({ pointerId: 'T' + t.identifier, pointerType: 'pen', clientX: t.clientX, clientY: t.clientY,
+  pressure: t.force > 0 ? Math.min(1, t.force) : 0, buttons: 1, button: 0, target: t.target });
+let stylusOn = null;   // identifier of the pencil touch now on the glass
+function penTouchStart(c, e) {
+  const t = stylusTouch(e); if (!t) return;
+  stylusOn = t.identifier;
+  if (c.active && c.active.type === 'pen' && c.active.via !== 'touch') return;   // pointer events already have it
+  if (c.pinch || !c.loaded || $('#ed').hidden) return;
+  const tg = document.elementFromPoint(t.clientX, t.clientY) || t.target;
+  if (!tg || !tg.closest || tg.closest('.datebtn, .selbar')) return;
+  if (tg.closest('.sel') && ui.tool === 'lasso') return;
+  const el = tg.closest('.page'); if (!el) return;
+  releaseFocus();
+  if (beginStroke(c, el, touchPt(t), false) && c.active) { c.active.via = 'touch'; c.active.t0 = performance.now(); diag.touch++; }
+}
+function penTouchMove(c, e) {
+  const a = c.active; if (!a || a.type !== 'pen') return;
+  if (!a.via) {                                   // pointer-driven: hand over if pointer moves stopped coming
+    const t = stylusTouch(e); if (!t) return;
+    if ((a.tmMiss = (a.tmMiss || 0) + 1) < 3) return;
+    a.via = 'touch'; a.id = 'T' + t.identifier; diag.handover++;
+  }
+  if (a.via !== 'touch') return;
+  const t = stylusTouch(e, +String(a.id).slice(1)); if (!t) return;
+  lastPen = performance.now();
+  if (a.erase) showCursor(c, t);
+  feedPoints(c, a, [touchPt(t)]);
+}
+function penTouchEnd(c, e) {
+  const t = stylusTouch(e); if (t && t.identifier === stylusOn) stylusOn = null;
+  const a = c.active; if (!a || a.via !== 'touch') return;
+  if (!stylusTouch(e, +String(a.id).slice(1))) return;
+  endPointer({ pointerId: a.id, pointerType: 'pen' }, e.type === 'touchcancel');
+}
+function penToTouch(e) {
+  const c = cur, a = c && c.active;
+  if (!a || a.type !== 'pen' || a.via || e.pointerType !== 'pen' || e.pointerId !== a.id || stylusOn === null) return false;
+  a.via = 'touch'; a.id = 'T' + stylusOn; diag.handover++;
+  return true;
+}
+/* A text box (or button) left holding the focus lets Scribble grab the pencil: let go of it. */
+function releaseFocus() {
+  const a = document.activeElement;
+  if (!a || a === document.body || !a.blur) return;
+  const sheet = a.closest && a.closest('.sheet');
+  if (sheet && !sheet.hidden) return;
+  a.blur();
+}
 /* Highlighter layer is soft, so it lives at half resolution: a quarter of the memory. */
 function sizeInk(pg, w, h) {
   pg.ink.width = w; pg.ink.height = h;
@@ -1909,7 +1972,7 @@ function penDownDuringPan() {
 
 viewer.addEventListener('touchstart', e => {
   const c = cur; if (!c) return;
-  if ([...e.changedTouches].some(t => t.touchType === 'stylus')) { e.preventDefault(); return; }
+  if ([...e.changedTouches].some(t => t.touchType === 'stylus')) { e.preventDefault(); penTouchStart(c, e); return; }
   if (e.target.closest && e.target.closest('button, input, .selbar')) return;
   if (!(e.target.closest && e.target.closest('.sel'))) e.preventDefault();
   stopGlide();
@@ -1943,6 +2006,7 @@ viewer.addEventListener('touchstart', e => {
 viewer.addEventListener('touchmove', e => {
   const c = cur; if (!c) return;
   if (e.cancelable && !(e.target.closest && e.target.closest('input'))) e.preventDefault();
+  if (c.active && c.active.type === 'pen') penTouchMove(c, e);
   if (tap) { const t = e.touches[0]; if (!t || e.touches.length > 1 || Math.hypot(t.clientX - tap.x, t.clientY - tap.y) > 10) tap = null; }
   if (lp) { const t = e.touches[0]; if (!t || e.touches.length > 1 || Math.hypot(t.clientX - lp.x, t.clientY - lp.y) > 10) cancelLp(); }
   if (c.pinch) { const d = directTouches(e); if (d.length >= 2) movePinch(c, d); return; }
@@ -1952,6 +2016,7 @@ viewer.addEventListener('touchmove', e => {
 function touchEnd(e) {
   if (isStylus(e) && e.cancelable) e.preventDefault();
   const c = cur; if (!c) return;
+  penTouchEnd(c, e);
   touchCount = directTouches(e).length;
   if (c.pinch && touchCount < 2) endPinch(c);
   if (pan && ![...e.touches].some(t => t.identifier === pan.id)) { if (e.type === 'touchend') endPan(c); else pan = null; }
@@ -2584,6 +2649,8 @@ function openDiag() {
     ['닿음 신호가 늦게 와서 앱이 살린 획', diag.lateStart],
     ['뗌 신호가 안 와서 앱이 마무리한 획', diag.lateEnd],
     ['아이패드가 도중에 끊은 획', diag.cancel],
+    ['펜 신호가 끊겨 터치 신호로 그린 획', diag.touch || 0],
+    ['그리는 도중 터치 신호로 이어 붙인 획', diag.handover || 0],
     ['두 손가락 확대 중이라 무시된 펜', ig.pinch || 0],
     ['페이지 밖이라 무시된 펜', ig.outside || 0],
   ];
@@ -2594,6 +2661,15 @@ $('#diag-btn').addEventListener('click', openDiag);
 $('#dg-close').addEventListener('click', () => { $('#diag-sheet').hidden = true; });
 $('#dg-reset').addEventListener('click', () => { Object.assign(diag, DIAG0()); saveDiag(); openDiag(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveDiag(); });
+
+/* Pencil taps on buttons: nothing should keep the focus afterwards, and a closed sheet never keeps it. */
+document.addEventListener('pointerup', e => {
+  if (e.pointerType !== 'pen') return;
+  setTimeout(() => { const a = document.activeElement; if (a && a.tagName === 'BUTTON') a.blur(); }, 0);
+}, true);
+new MutationObserver(ms => {
+  for (const m of ms) if (m.target.hidden && m.target.contains(document.activeElement)) document.activeElement.blur();
+}).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
 
 /* ---------- jumping around long documents ---------- */
 function goToPage(i) {
@@ -2628,13 +2704,17 @@ function moveScrub(e) {
 scrubH.addEventListener('pointerdown', e => {
   const c = cur; if (!c) return;
   e.preventDefault(); e.stopPropagation();
-  try { scrubH.setPointerCapture(e.pointerId); } catch {}
+  if (e.pointerType !== 'pen') { try { scrubH.setPointerCapture(e.pointerId); } catch {} }
   stopGlide();
   scrubbing = { id: e.pointerId, off: e.clientY - scrubH.getBoundingClientRect().top, page: c.curPage };
   scrub.classList.add('active'); scrubTip.hidden = false;
   moveScrub(e);
 });
-window.addEventListener('pointermove', e => { if (scrubbing && e.pointerId === scrubbing.id) { e.preventDefault(); moveScrub(e); } });
+window.addEventListener('pointermove', e => {
+  if (!scrubbing || e.pointerId !== scrubbing.id) return;
+  if (e.pointerType === 'pen' && !(e.buttons & 1) && !e.pressure) { endScrub(e); return; }   // lifted, but no "lifted" signal
+  e.preventDefault(); moveScrub(e);
+});
 const endScrub = e => {
   if (!scrubbing || e.pointerId !== scrubbing.id) return;
   scrubbing = null; scrub.classList.remove('active'); scrubTip.hidden = true;
@@ -2642,6 +2722,7 @@ const endScrub = e => {
 };
 window.addEventListener('pointerup', endScrub, true);
 window.addEventListener('pointercancel', endScrub, true);
+window.addEventListener('pointerdown', e => { if (scrubbing && e.pointerId !== scrubbing.id && e.target !== scrubH) endScrub({ pointerId: scrubbing.id }); }, true);
 
 /* Page picker: thumbnails of every page plus a page-number box. */
 const navThumbs = new Map();
